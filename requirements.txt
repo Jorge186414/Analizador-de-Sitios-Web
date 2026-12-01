@@ -1,0 +1,5 @@
+selenium>=4.15
+beautifulsoup4>=4.12
+requests>=2.31
+streamlit>=1.37
+tzdata; sys_platform == "win32"
