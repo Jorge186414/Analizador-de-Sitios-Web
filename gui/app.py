@@ -12,7 +12,7 @@ from tkinter import filedialog, messagebox, ttk
 from core.activity_log import CANCELACION, CAPTCHA, ERROR, SISTEMA
 from core.controller import AppController, Prompt
 from core.cleaning import CLEANING_CATALOG, pandas_available
-from core.exporters import ExportUnavailable, export_csv, export_json, export_xlsx
+from core.exporters import ExportUnavailable, export_csv, export_filename, export_json, export_xlsx
 from core.login import LoginResponse
 from core.models import ELEMENT_CATALOG, METHOD_LABELS, ExtractionOptions
 from gui.login_dialog import LoginDialog
@@ -275,6 +275,10 @@ class App(tk.Tk):
             self._busy_shown = c.busy
             self._set_busy(c.busy)
 
+        done = c.take_completion()
+        if done:  # aviso de extracción terminada (fuera de este ciclo para no bloquear el sondeo)
+            self.after(50, lambda m=done: messagebox.showinfo("Extracción terminada", m))
+
         self._update_pagination_option()
         self._update_method_option()
 
@@ -437,7 +441,8 @@ class App(tk.Tk):
         if not self.ctrl.results:
             return
         ext = {"json": ".json", "csv": ".csv", "xlsx": ".xlsx"}[fmt]
-        path = filedialog.asksaveasfilename(defaultextension=ext, filetypes=[(fmt.upper(), f"*{ext}")])
+        path = filedialog.asksaveasfilename(defaultextension=ext, filetypes=[(fmt.upper(), f"*{ext}")],
+                                            initialfile=export_filename(self.ctrl.results_url, ext))
         if not path:
             return
         try:

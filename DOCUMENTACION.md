@@ -114,7 +114,7 @@ web_extractor/
 |---|---|
 | `core/errors.py`, `core/blocking.py`, `core/static_session.py` | Excepciones comunes (`ScrapingCancelled`, `BrowserError`); detección de bloqueos/captchas por título y texto (`detect_block`); `RequestsSession`, la sesión sin navegador usada por la extracción con BeautifulSoup. |
 | `core/compare.py` | `compare_reports(anterior, nuevo)`: texto y conteo de diferencias entre dos análisis del mismo sitio. Solo depende de `models`. |
-| `core/cleaning.py` | `CLEANING_CATALOG` (las 5 opciones de limpieza que dibujan ambas interfaces) y `clean_results()`, que limpia con pandas. pandas se importa solo al limpiar. |
+| `core/cleaning.py` | **La capa de pandas: es el único módulo que importa pandas y openpyxl**, siempre de forma diferida. Contiene `CLEANING_CATALOG` (las 5 opciones de limpieza que dibujan ambas interfaces), `clean_results()` (limpieza) y la escritura tabular `csv_text()` / `xlsx_bytes()` con sus ayudas, además de `ExportUnavailable`. |
 | `core/pipeline.py` | Orquesta los módulos de bajo nivel en dos casos de uso: `run_analysis()` y `run_extraction()` (incluye el recorrido de páginas y el registro de datos repetidos omitidos). No sabe nada de ventanas ni de Streamlit. |
 
 ### 3.5 Lógica especializada (`core/`)
@@ -129,7 +129,7 @@ web_extractor/
 | `browser.py` | `BrowserSession`: abre Chrome, Firefox o Edge en modo visible, navega, hace scroll, hace clic en «siguiente» / «cargar más», detecta captchas, gestiona el login y entrega las cookies de la sesión a `requests`. | **Sí** |
 | `static_session.py` | `RequestsSession`: alternativa a `BrowserSession` para sitios estáticos. Descarga con `requests`, sin navegador, y ofrece la misma interfaz (`open`, `page_html`, `current_url`…). Si el sitio responde 401/403/429/503, o muestra un captcha, falla con un mensaje que recomienda Selenium. | No |
 | `extractor.py` | Un extractor por tipo de elemento sobre HTML ya renderizado (BeautifulSoup) y la **eliminación de registros repetidos**. No depende de Selenium. | No |
-| `exporters.py` | Convierte los resultados a JSON, CSV y Excel (`results_to_xlsx`: hoja «Resumen» + una hoja por tipo de elemento), como texto, bytes o archivo. CSV y Excel usan pandas (el CSV tiene respaldo con el módulo `csv` si falta; Excel necesita pandas y openpyxl y, si faltan, lanza `ExportUnavailable`). | Pandas, solo al exportar |
+| `exporters.py` | Convierte los resultados a JSON, CSV y Excel, como texto, bytes o archivo. `export_filename(url, ext)` da el nombre de todo archivo exportado: `extraccion_<sitio>.<ext>` (dominio sin «www.», puntos como guion bajo; «sitio» si no se puede deducir). No usa pandas directamente: delega el CSV y el Excel (hoja «Resumen» + una hoja por tipo de elemento) en `cleaning.py`. Si falta pandas, el CSV se genera con el módulo `csv` y Excel lanza `ExportUnavailable`. | No |
 | `history.py` | Historial de análisis en memoria (hora, URL, renderizado, frameworks y tipo de sitio). | No |
 | `activity_log.py` | Bitácora de actividad con hora de México y clasificación automática del tipo de actividad. | No |
 
@@ -196,7 +196,8 @@ Un módulo de abajo nunca importa a uno de arriba: `core/` no sabe que existe `g
 6. **Sin datos repetidos:** dentro de cada tipo de elemento, un registro idéntico a uno anterior no se guarda. Se ignoran los campos que solo numeran (`pagina`, `lista`, `tabla`, `formulario`) y los de hora/método (`extraido_en`, `metodo`) para que listas o tablas iguales también cuenten como repetidas. El registro indica cuántos se omitieron.
 7. **Limpieza de datos (opcional, pandas):** con `ExtractionOptions.clean`, `pipeline._clean()` llama a `core/cleaning.py` (`clean_results`) sobre el resultado final. Cada tipo de elemento se convierte en un `DataFrame` y se aplican, según las casillas: recorte de espacios, eliminación de registros vacíos (un registro con solo campos estructurales como `padre` o `lazy` cuenta como vacío), de columnas vacías, conversión de textos numéricos y eliminación de repetidos nuevos. No modifica los datos originales, no cambia los tipos de las demás columnas y, si pandas no está instalado, se omite con un aviso en el Registro.
 8. **Hora y método (opcional):** con `ExtractionOptions.stamp` activo, `extractor.stamp_records()` agrega a cada registro `extraido_en` (hora de Ciudad de México en el momento de extraer esa página) y `metodo` (`Selenium` o `BeautifulSoup`). Ambos campos están en `STAMP_FIELDS`, que se ignora al comparar repetidos, así que un registro igual en otra página o a otra hora sigue contando como repetido.
-9. El controlador guarda los resultados y la interfaz los muestra; desde ahí se exportan a JSON o CSV.
+9. **Aviso de finalización:** al terminar, `_finish_results` deja un mensaje en `controller.completion` (total de registros, tipos de elemento y método) y cambia la huella de estado. Cada interfaz lo toma una sola vez con `take_completion()`: Tkinter lo muestra en un cuadro de información y Streamlit como mensaje verde más una notificación (`st.toast`). Si la extracción se cancela o falla no se genera.
+10. El controlador guarda los resultados y la interfaz los muestra; desde ahí se exportan a JSON o CSV.
 
 ### 4.4 Captcha e inicio de sesión: el mecanismo `Prompt`
 
@@ -255,12 +256,13 @@ Detalles:
 1. **Lógica fuera de la interfaz.** Todo el comportamiento vive en `core/`; las interfaces solo dibujan. Es lo que garantiza que Tkinter y Streamlit "trabajen igual".
 2. **Módulos puros, probables sin navegador.** `extractor`, `pagination`, `discovery`, `analyzer` (parte estática), `exporters`, `history`, `activity_log` y `models` no usan Selenium. `discovery` recibe `fetch` como parámetro y `AppController` recibe los casos de uso como parámetros opcionales, de modo que se pueden sustituir por simulaciones en las pruebas.
 3. **Selenium aislado.** Solo `browser.py` lo importa de forma directa; `login.py` lo hace de forma diferida, `analyze_dynamic` recibe el `driver` ya creado y `pipeline.py` importa `BrowserSession` de forma diferida.
-4. **Un único catálogo de elementos.** `ELEMENT_CATALOG` alimenta la interfaz y el extractor, así que añadir un tipo no exige tocar las pantallas.
-5. **Análisis siempre con navegador visible.** Es necesario para ver el sitio ya renderizado y para que una persona pueda resolver captchas y logins. La extracción con BeautifulSoup es opcional y solo se ofrece en sitios estáticos. Con Streamlit el navegador se abre en el equipo donde corre el servidor, por eso el servidor escucha por defecto solo en `localhost`.
-6. **Método de extracción decidido por el análisis.** Un sitio dinámico no se puede extraer bien con HTML descargado, así que solo permite Selenium; el controlador lo hace cumplir aunque una interfaz pida otro método. Ambas interfaces muestran el mismo selector.
-7. **Extracción legítima primero.** El análisis informa de APIs y feeds verificados antes de recomendar scraping, y muestra lo que dice `robots.txt`.
-8. **Datos repetidos descartados en la extracción**, no al exportar: así la tabla, el JSON y el CSV siempre coinciden.
-9. **Privacidad de credenciales.** Existen solo en memoria durante el envío y nunca se registran.
+4. **pandas aislado en `core/cleaning.py`.** Ningún otro módulo lo importa (se comprueba con una búsqueda de `import pandas`). Sin pandas, la aplicación arranca, extrae y exporta JSON y CSV; solo se omite la limpieza y Excel avisa qué instalar.
+5. **Un único catálogo de elementos.** `ELEMENT_CATALOG` alimenta la interfaz y el extractor, así que añadir un tipo no exige tocar las pantallas.
+6. **Análisis siempre con navegador visible.** Es necesario para ver el sitio ya renderizado y para que una persona pueda resolver captchas y logins. La extracción con BeautifulSoup es opcional y solo se ofrece en sitios estáticos. Con Streamlit el navegador se abre en el equipo donde corre el servidor, por eso el servidor escucha por defecto solo en `localhost`.
+7. **Método de extracción decidido por el análisis.** Un sitio dinámico no se puede extraer bien con HTML descargado, así que solo permite Selenium; el controlador lo hace cumplir aunque una interfaz pida otro método. Ambas interfaces muestran el mismo selector.
+8. **Extracción legítima primero.** El análisis informa de APIs y feeds verificados antes de recomendar scraping, y muestra lo que dice `robots.txt`.
+9. **Datos repetidos descartados en la extracción**, no al exportar: así la tabla, el JSON y el CSV siempre coinciden.
+10. **Privacidad de credenciales.** Existen solo en memoria durante el envío y nunca se registran.
 
 ---
 

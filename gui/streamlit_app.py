@@ -23,8 +23,8 @@ import streamlit as st  # noqa: E402
 
 from core.controller import AppController  # noqa: E402
 from core.cleaning import CLEANING_CATALOG, pandas_available  # noqa: E402
-from core.exporters import (XLSX_MIME, ExportUnavailable, results_to_csv,  # noqa: E402
-                            results_to_json, results_to_xlsx)
+from core.exporters import (XLSX_MIME, ExportUnavailable, export_filename,  # noqa: E402
+                            results_to_csv, results_to_json, results_to_xlsx)
 from core.login import LoginResponse  # noqa: E402
 from core.models import (ELEMENT_CATALOG, METHOD_LABELS, RELATED_NOTES, SITE_DYNAMIC,  # noqa: E402
                          ExtractionOptions)
@@ -378,16 +378,17 @@ def _tab_results() -> None:
     records = [{col: _short(v) for col, v in rec.items()} for rec in results.get(key, [])]
     st.dataframe(records, use_container_width=True)
     c1, c2, c3, _ = st.columns([1, 1, 1, 3])
-    c1.download_button("Exportar JSON", results_to_json(results, ctrl.results_url), "resultados.json",
+    f_json, f_csv, f_xlsx = (export_filename(ctrl.results_url, e) for e in ("json", "csv", "xlsx"))
+    c1.download_button("Exportar JSON", results_to_json(results, ctrl.results_url), f_json,
                        "application/json", key="dl_json",
-                       on_click=ctrl.log, args=("Exportado: resultados.json (descarga desde el navegador)",))
-    c2.download_button("Exportar CSV", results_to_csv(results).encode("utf-8-sig"), "resultados.csv",
+                       on_click=ctrl.log, args=(f"Exportado: {f_json} (descarga desde el navegador)",))
+    c2.download_button("Exportar CSV", results_to_csv(results).encode("utf-8-sig"), f_csv,
                        "text/csv", key="dl_csv",
-                       on_click=ctrl.log, args=("Exportado: resultados.csv (descarga desde el navegador)",))
+                       on_click=ctrl.log, args=(f"Exportado: {f_csv} (descarga desde el navegador)",))
     try:
-        c3.download_button("Exportar Excel", results_to_xlsx(results, ctrl.results_url), "resultados.xlsx",
+        c3.download_button("Exportar Excel", results_to_xlsx(results, ctrl.results_url), f_xlsx,
                            XLSX_MIME, key="dl_xlsx",
-                           on_click=ctrl.log, args=("Exportado: resultados.xlsx (descarga desde el navegador)",))
+                           on_click=ctrl.log, args=(f"Exportado: {f_xlsx} (descarga desde el navegador)",))
     except ExportUnavailable as exc:
         c3.button("Exportar Excel", disabled=True, help=str(exc), key="dl_xlsx_off")
 
@@ -486,6 +487,14 @@ if a3.button("Cancelar", disabled=not busy):
 if busy:
     st.caption("⏳ Trabajando… el estado se actualiza solo.")
 
+_done = ctrl.take_completion()
+if _done:
+    st.session_state["done_msg"] = _done
+    st.toast("Extracción terminada", icon="✅")
+if busy:
+    st.session_state.pop("done_msg", None)  # una tarea nueva borra el aviso anterior
+if st.session_state.get("done_msg"):
+    st.success(st.session_state["done_msg"], icon="✅")
 _notice = st.session_state.pop("notice", None)
 if _notice:
     st.info(_notice, icon="ℹ️")

@@ -85,6 +85,8 @@ class AppController:
         self.pending: Prompt | None = None
         self.last_error: str | None = None
         self.error_count = 0
+        self.completion: str | None = None   # aviso «terminó la extracción» pendiente de mostrar
+        self.completion_version = 0
 
         # Contadores de versión: las interfaces comparan para saber qué redibujar
         self.report_version = 0
@@ -321,17 +323,24 @@ class AppController:
         def task() -> None:
             data = self._run_extraction(opts, self.log, self._captcha_handler,
                                         self.cancel_event, login_handler=self._login_handler)
-            self._finish_results(data)
+            self._finish_results(data, opts.method)
 
         self._start(task)
         return True
+
+    def take_completion(self) -> str | None:
+        """Mensaje de «extracción terminada» (una sola vez); None si no hay ninguno pendiente."""
+        with self._lock:
+            msg, self.completion = self.completion, None
+            return msg
 
     def signature(self) -> tuple:
         """Huella del estado visible; si cambia, la interfaz debe redibujarse."""
         with self._lock:
             p = self.pending
             return (self.busy, id(p) if p else None, self.report_version, self.history_version,
-                    self.results_version, len(self.logs), len(self.activity), self.error_count)
+                    self.results_version, len(self.logs), len(self.activity), self.error_count,
+                    self.completion_version)
 
     def cancel(self) -> None:
         if not self.busy:
@@ -386,12 +395,21 @@ class AppController:
         self.record(EXTRACCION, f"Resultados de la extracción de {previo} eliminados al analizar un "
                                 "sitio nuevo (el historial de análisis se conserva)")
 
-    def _finish_results(self, data: dict[str, list[dict]]) -> None:
+    def _finish_results(self, data: dict[str, list[dict]], method: str = "selenium") -> None:
+        total = sum(len(v) for v in data.values())
+        metodo = METHOD_LABELS.get(method, method).split(" (")[0]
+        if total:
+            msg = (f"La extracción de datos terminó: {total} registro(s) en {len(data)} tipo(s) de elemento "
+                   f"(método: {metodo}). Revísalos en «Resultados» y expórtalos cuando quieras.")
+        else:
+            msg = (f"La extracción de datos terminó, pero no se encontró ningún registro (método: {metodo}). "
+                   "Revisa los elementos elegidos o el sitio.")
         with self._lock:
             self.results = data
             self.results_url = self.last_url
             self.results_version += 1
-        total = sum(len(v) for v in data.values())
+            self.completion = msg
+            self.completion_version += 1
         self.record(EXTRACCION, f"Extracción finalizada: {total} registro(s) en {len(data)} tipo(s) de elemento")
 
     # ------------------------------------------ avisos que esperan al usuario
