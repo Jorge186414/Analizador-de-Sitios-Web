@@ -11,7 +11,8 @@ from tkinter import filedialog, messagebox, ttk
 
 from core.activity_log import CANCELACION, CAPTCHA, ERROR, SISTEMA
 from core.controller import AppController, Prompt
-from core.exporters import export_csv, export_json
+from core.cleaning import CLEANING_CATALOG, pandas_available
+from core.exporters import ExportUnavailable, export_csv, export_json, export_xlsx
 from core.login import LoginResponse
 from core.models import ELEMENT_CATALOG, METHOD_LABELS, ExtractionOptions
 from gui.login_dialog import LoginDialog
@@ -40,6 +41,8 @@ class App(tk.Tk):
         self.scroll_var = tk.IntVar(value=0)
         self.pages_var = tk.IntVar(value=1)
         self.method_var = tk.StringVar(value="selenium")
+        self.stamp_var = tk.BooleanVar(value=False)
+        self.clean_vars = {k: tk.BooleanVar(value=False) for k in CLEANING_CATALOG}
         self.method_status_var = tk.StringVar()
         self._method_shown: object = "init"
         self.pag_status_var = tk.StringVar()
@@ -66,6 +69,10 @@ class App(tk.Tk):
         entry.bind("<Return>", lambda _e: self.on_analyze())
         self.btn_analyze = ttk.Button(top, text="Analizar sitio", command=self.on_analyze)
         self.btn_analyze.grid(row=0, column=2, **pad)
+        # Se habilita solo si la URL escrita ya está en el historial de análisis
+        self.btn_reanalyze = ttk.Button(top, text="Analizar de nuevo y comparar", command=self.on_reanalyze,
+                                        state="disabled")
+        self.btn_reanalyze.grid(row=0, column=3, **pad)
         ttk.Label(top, foreground="#555",
                   text="El análisis siempre abre el navegador (Selenium) para detectar si el sitio es "
                        "estático o dinámico.").grid(row=1, column=1, sticky="w", **pad)
@@ -132,6 +139,17 @@ class App(tk.Tk):
         self.rb_bs4 = ttk.Radiobutton(opts, text=METHOD_LABELS["bs4"], value="bs4",
                                       variable=self.method_var, state="disabled")
         self.rb_bs4.grid(row=2, column=3, columnspan=3, sticky="w", **pad)
+        ttk.Checkbutton(opts, text="Guardar hora de extracción (CDMX) y método usado en cada registro",
+                        variable=self.stamp_var).grid(row=4, column=0, columnspan=6, sticky="w", **pad)
+        clean = ttk.LabelFrame(opts, text="Limpieza de datos (pandas)")
+        clean.grid(row=5, column=0, columnspan=6, sticky="ew", **pad)
+        has_pd = pandas_available()
+        for i, (key, label) in enumerate(CLEANING_CATALOG.items()):
+            ttk.Checkbutton(clean, text=label, variable=self.clean_vars[key],
+                            state="normal" if has_pd else "disabled").grid(row=i, column=0, sticky="w", padx=6)
+        if not has_pd:
+            ttk.Label(clean, foreground="#a00", text="pandas no está instalado: pip install pandas").grid(
+                row=len(CLEANING_CATALOG), column=0, sticky="w", padx=6)
         ttk.Label(opts, textvariable=self.method_status_var, foreground="#555", wraplength=560,
                   justify="left").grid(row=3, column=0, columnspan=6, sticky="w", **pad)
 
@@ -147,6 +165,9 @@ class App(tk.Tk):
         self.btn_csv = ttk.Button(actions, text="Exportar CSV", command=lambda: self.on_export("csv"),
                                   state="disabled")
         self.btn_csv.pack(side="right", padx=6)
+        self.btn_xlsx = ttk.Button(actions, text="Exportar Excel", command=lambda: self.on_export("xlsx"),
+                                   state="disabled")
+        self.btn_xlsx.pack(side="right")
 
         # --- Resultados, registro y bitácora ---
         bottom = ttk.PanedWindow(self, orient="vertical")
@@ -358,6 +379,8 @@ class App(tk.Tk):
 
     def _set_busy(self, busy: bool) -> None:
         self.btn_analyze.configure(state="disabled" if busy else "normal")
+        known = self.ctrl.analyzed_entry(self.url_var.get()) is not None
+        self.btn_reanalyze.configure(state="normal" if known and not busy else "disabled")
         self.btn_extract.configure(state="disabled" if busy else "normal")
         self.btn_cancel.configure(state="normal" if busy else "disabled")
 
@@ -373,7 +396,14 @@ class App(tk.Tk):
     def on_analyze(self) -> None:
         url = self._validated_url()
         if url:
-            self.ctrl.start_analysis(url, self.browser_var.get())
+            msg = self.ctrl.analyze_or_reuse(url, self.browser_var.get())
+            if msg:
+                messagebox.showinfo("Sitio ya analizado", msg)
+
+    def on_reanalyze(self) -> None:
+        url = self._validated_url()
+        if url:
+            self.ctrl.start_reanalysis(url, self.browser_var.get())
 
     def on_extract(self) -> None:
         url = self._validated_url()
@@ -392,6 +422,8 @@ class App(tk.Tk):
                 scroll_times=int(self.scroll_var.get()),
                 max_pages=int(self.pages_var.get()) if self.ctrl.pagination_for(url) else 1,
                 method=self.method_var.get(),
+                stamp=bool(self.stamp_var.get()),
+                clean=[k for k, v in self.clean_vars.items() if v.get()],
             )
         except (tk.TclError, ValueError):
             messagebox.showwarning("Opciones inválidas", "Revisa los valores de espera y scrolls.")
@@ -404,16 +436,18 @@ class App(tk.Tk):
     def on_export(self, fmt: str) -> None:
         if not self.ctrl.results:
             return
-        ext = ".json" if fmt == "json" else ".csv"
+        ext = {"json": ".json", "csv": ".csv", "xlsx": ".xlsx"}[fmt]
         path = filedialog.asksaveasfilename(defaultextension=ext, filetypes=[(fmt.upper(), f"*{ext}")])
         if not path:
             return
         try:
             if fmt == "json":
                 export_json(path, self.ctrl.results, self.ctrl.results_url)
+            elif fmt == "xlsx":
+                export_xlsx(path, self.ctrl.results, self.ctrl.results_url)
             else:
                 export_csv(path, self.ctrl.results)
-        except OSError as exc:
+        except (OSError, ExportUnavailable) as exc:
             messagebox.showerror("Error al exportar", str(exc))
             return
         self.ctrl.log(f"Exportado: {path}")
@@ -493,6 +527,7 @@ class App(tk.Tk):
         state = "normal" if keys else "disabled"
         self.btn_json.configure(state=state)
         self.btn_csv.configure(state=state)
+        self.btn_xlsx.configure(state=state)
 
     def _show_type(self) -> None:
         idx = self.type_combo.current()

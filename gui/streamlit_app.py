@@ -22,9 +22,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import streamlit as st  # noqa: E402
 
 from core.controller import AppController  # noqa: E402
-from core.exporters import results_to_csv, results_to_json  # noqa: E402
+from core.cleaning import CLEANING_CATALOG, pandas_available  # noqa: E402
+from core.exporters import (XLSX_MIME, ExportUnavailable, results_to_csv,  # noqa: E402
+                            results_to_json, results_to_xlsx)
 from core.login import LoginResponse  # noqa: E402
-from core.models import ELEMENT_CATALOG, METHOD_LABELS, ExtractionOptions  # noqa: E402
+from core.models import (ELEMENT_CATALOG, METHOD_LABELS, RELATED_NOTES, SITE_DYNAMIC,  # noqa: E402
+                         ExtractionOptions)
 
 DEFAULT_ELEMENTS = ("links", "headers", "meta")
 
@@ -49,6 +52,9 @@ def _init_state() -> None:
     st.session_state.setdefault("url", "https://")
     st.session_state.setdefault("browser", "chrome")
     st.session_state.setdefault("method", "selenium")
+    st.session_state.setdefault("stamp", False)
+    for _k in CLEANING_CATALOG:
+        st.session_state.setdefault(f"clean_{_k}", False)
     st.session_state.setdefault("wait", 3.0)
     st.session_state.setdefault("scrolls", 0)
     st.session_state.setdefault("max_pages", 1)
@@ -170,7 +176,18 @@ def _on_analyze() -> None:
     if err:
         st.warning(err)
         return
-    ctrl.start_analysis(st.session_state["url"], st.session_state["browser"])
+    msg = ctrl.analyze_or_reuse(st.session_state["url"], st.session_state["browser"])
+    if msg:
+        st.session_state["notice"] = msg  # se muestra tras el rerun
+    st.rerun()
+
+
+def _on_reanalyze() -> None:
+    err = ctrl.validate_url(st.session_state["url"])
+    if err:
+        st.warning(err)
+        return
+    ctrl.start_reanalysis(st.session_state["url"], st.session_state["browser"])
     st.rerun()
 
 
@@ -190,6 +207,8 @@ def _on_extract() -> None:
         scroll_times=int(st.session_state["scrolls"]),
         max_pages=int(st.session_state["max_pages"]) if ctrl.pagination_for(st.session_state["url"]) else 1,
         method=st.session_state["method"],
+        stamp=bool(st.session_state["stamp"]),
+        clean=[k for k in CLEANING_CATALOG if st.session_state.get(f"clean_{k}")],
     )
     ctrl.start_extraction(opts)
     st.rerun()
@@ -201,6 +220,131 @@ def _short(value) -> str:
     return text[:300]
 
 
+def _fmt(n: int | None) -> str:
+    return "—" if n is None else f"{n:,}"
+
+
+def _render_comparison(cmp) -> None:
+    """Comparación con el análisis anterior, en tablas y listas."""
+    st.subheader("🔁 Comparación con el análisis anterior")
+    st.caption(f"Análisis anterior: {cmp.old_stamp}")
+    if cmp.total == 0:
+        st.success("Sin cambios: el sitio se ve igual que en el análisis anterior.")
+    else:
+        st.warning(f"Diferencias encontradas: {cmp.total}")
+    if cmp.changed:
+        st.dataframe([{"Campo": c, "Antes": a, "Ahora": b} for c, a, b in cmp.changed],
+                     hide_index=True)
+    if cmp.appeared or cmp.gone:
+        st.markdown("**Mecanismos de carga**")
+        for c, n in cmp.appeared:
+            st.markdown(f"- :green[+ Nuevo] · {c}: **{n}**")
+        for c, n in cmp.gone:
+            st.markdown(f"- :red[− Ya no se detecta] · {c}: **{n}**")
+    if cmp.sources_new or cmp.sources_gone:
+        st.markdown("**Vías oficiales verificadas**")
+        for k, u in cmp.sources_new:
+            st.markdown(f"- :green[+ Nueva] · {k}: {u}")
+        for k, u in cmp.sources_gone:
+            st.markdown(f"- :red[− Ya no responde] · {k}: {u}")
+    if cmp.same:
+        st.caption("Sin cambios en: " + ", ".join(cmp.same))
+
+
+def _render_report(rep) -> None:
+    """Dibuja el análisis con formato: métricas, tarjetas de color, tablas y secciones plegables."""
+    st.markdown(f"**URL:** {rep.url}")
+
+    # --- Resumen ---
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Tipo de sitio", rep.site_type.capitalize() if rep.site_type else "Sin determinar")
+    c2.metric("Código HTTP", rep.status_code if rep.status_code is not None else "—")
+    c3.metric("Nodos del DOM", _fmt(rep.static_node_count),
+              None if rep.rendered_node_count is None else
+              f"{rep.rendered_node_count - rep.static_node_count:+,} al renderizar")
+    c4.metric("Texto visible (caracteres)", _fmt(rep.static_text_len),
+              None if rep.rendered_text_len is None else
+              f"{rep.rendered_text_len - rep.static_text_len:+,} al renderizar")
+
+    # --- Tipo de sitio y método de extracción ---
+    if rep.site_type:
+        st.subheader("🧭 Tipo de sitio y extracción")
+        if rep.site_type == SITE_DYNAMIC:
+            st.warning("**Sitio dinámico:** el contenido depende de JavaScript.")
+        else:
+            st.success("**Sitio estático:** el contenido ya viene en el HTML inicial.")
+        badges = " ".join(f":blue-background[{METHOD_LABELS[m].split(' (')[0]}]" for m in rep.extraction_methods)
+        st.markdown(f"Extracción disponible: {badges}")
+        if not rep.bs4_allowed:
+            st.caption(f"BeautifulSoup no disponible: {rep.bs4_blocked_reason}.")
+        if rep.site_type_reasons:
+            with st.expander("¿Por qué se clasificó así?"):
+                for r in rep.site_type_reasons:
+                    st.markdown(f"- {r}")
+
+    # --- Vías oficiales ---
+    if rep.discovery_done:
+        st.subheader("🏛️ Vías oficiales (API / feeds)")
+        usable = rep.usable_sources
+        if usable:
+            apis = sum(1 for s in usable if s.category == "api")
+            st.success(f"Se verificó que el sitio ofrece {apis} API y {len(usable) - apis} feed(s) utilizable(s). "
+                       "Usarlas es la forma legítima y más estable de obtener datos; revisa sus condiciones de uso.")
+            st.dataframe([{"Tipo": "API" if s.category == "api" else "Feed", "Nombre": s.kind, "URL": s.url,
+                           "Nota": s.note} for s in usable], hide_index=True)
+        else:
+            st.info("No se verificó ninguna API ni feed utilizable. Puede existir una con registro o bajo "
+                    "solicitud: antes de hacer scraping revisa los términos de uso.")
+        sin = [s for s in rep.official_sources if not s.verified and s.category in ("api", "feed")]
+        related = [s for s in rep.official_sources if s.category == "related"]
+        if sin or related:
+            with st.expander(f"Recursos sin verificar o relacionados ({len(sin) + len(related)}) — no cuentan como API"):
+                for s in sin:
+                    st.markdown(f"- **{s.kind}** (declarada, sin verificar): {s.url}")
+                for s in related:
+                    nota = RELATED_NOTES.get(s.kind, "")
+                    st.markdown(f"- **{s.kind}**: {s.url}" + (f" — _{nota}_" if nota else ""))
+        if rep.robots_note:
+            st.caption(f"robots.txt: {rep.robots_note}")
+
+    # --- Paginación ---
+    if rep.pagination_checked:
+        st.subheader("📄 Paginación")
+        p = rep.pagination
+        if p is None:
+            st.info("No se detectó paginación en esta página.")
+            if rep.has("Scroll infinito CONFIRMADO") or rep.has("Scroll infinito (librería/clase)"):
+                st.caption("El contenido se carga con scroll infinito: usa la opción «Scrolls».")
+        else:
+            st.success(f"Se detectó paginación: **{p.label}**" + (f" · {p.pages_text}" if p.pages_hint else "")
+                       + ". Se habilitó «Páginas máx.» en las opciones.")
+            if p.next_url:
+                st.caption(f"Siguiente página: {p.next_url}")
+
+    # --- Mecanismos de carga ---
+    st.subheader("⚙️ Mecanismos de carga detectados")
+    if rep.findings:
+        st.dataframe([{"Categoría": f.category, "Mecanismo": f.name, "Evidencia": f.evidence}
+                      for f in rep.findings], hide_index=True)
+    else:
+        st.caption("Ninguno detectado.")
+    if rep.api_endpoints:
+        with st.expander(f"Posibles endpoints / peticiones ({len(rep.api_endpoints)})"):
+            st.code("\n".join(rep.api_endpoints[:25]), language=None)
+
+    # --- Recomendación ---
+    st.subheader("✅ Recomendación")
+    if not rep.site_type:
+        st.info("Sin determinar el tipo de sitio.")
+    elif rep.bs4_allowed:
+        st.success("Sitio estático: puedes extraer con **BeautifulSoup** (más rápido y ligero) "
+                   "o con **Selenium** (navegador visible).")
+    else:
+        st.info(f"Usa **Selenium** (navegador visible): {rep.bs4_blocked_reason}.")
+    for n in rep.notes:
+        st.caption(f"• {n}")
+
+
 def _tab_history() -> None:
     entries = list(reversed(ctrl.history.all()))  # más reciente primero
     if not entries:
@@ -210,7 +354,7 @@ def _tab_history() -> None:
         [{"Hora": e.timestamp.strftime("%H:%M:%S"), "URL": e.url, "Renderizado": e.rendering,
           "Frameworks": e.frameworks, "Tipo de sitio": e.site_type_label}
          for e in entries],
-        hide_index=True, use_container_width=True)
+        hide_index=True)
     labels = {e.id: f"{e.stamp} · {e.url}" for e in entries}
     if st.session_state.get("hist_sel") not in labels:
         st.session_state.pop("hist_sel", None)
@@ -233,13 +377,19 @@ def _tab_results() -> None:
     key = st.selectbox("Tipo", keys, format_func=lambda k: f"{k}  ({len(results[k])})", key="res_sel")
     records = [{col: _short(v) for col, v in rec.items()} for rec in results.get(key, [])]
     st.dataframe(records, use_container_width=True)
-    c1, c2, _ = st.columns([1, 1, 4])
+    c1, c2, c3, _ = st.columns([1, 1, 1, 3])
     c1.download_button("Exportar JSON", results_to_json(results, ctrl.results_url), "resultados.json",
                        "application/json", key="dl_json",
                        on_click=ctrl.log, args=("Exportado: resultados.json (descarga desde el navegador)",))
     c2.download_button("Exportar CSV", results_to_csv(results).encode("utf-8-sig"), "resultados.csv",
                        "text/csv", key="dl_csv",
                        on_click=ctrl.log, args=("Exportado: resultados.csv (descarga desde el navegador)",))
+    try:
+        c3.download_button("Exportar Excel", results_to_xlsx(results, ctrl.results_url), "resultados.xlsx",
+                           XLSX_MIME, key="dl_xlsx",
+                           on_click=ctrl.log, args=("Exportado: resultados.xlsx (descarga desde el navegador)",))
+    except ExportUnavailable as exc:
+        c3.button("Exportar Excel", disabled=True, help=str(exc), key="dl_xlsx_off")
 
 
 def _tab_activity() -> None:
@@ -255,7 +405,7 @@ def _tab_activity() -> None:
     st.dataframe(
         [{"Fecha y hora (CDMX)": e.stamp, "Tipo de actividad": e.tipo, "Detalle": e.mensaje}
          for e in reversed(entries)],
-        hide_index=True, use_container_width=True)
+        hide_index=True)
 
 
 # ----------------------------------------------------------------------- página
@@ -288,6 +438,15 @@ with st.sidebar:
     else:
         st.caption(f"Solo se puede extraer con Selenium: {_rep.bs4_blocked_reason}.")
 
+    st.checkbox("Guardar hora de extracción (CDMX) y método usado en cada registro", key="stamp", disabled=busy)
+
+    st.subheader("Limpieza de datos (pandas)")
+    _has_pd = pandas_available()
+    for _k, _label in CLEANING_CATALOG.items():
+        st.checkbox(_label, key=f"clean_{_k}", disabled=busy or not _has_pd)
+    if not _has_pd:
+        st.caption("pandas no está instalado: pip install pandas")
+
     st.header("Opciones de navegador")
     st.selectbox("Navegador", ["chrome", "firefox", "edge"], key="browser", disabled=busy)
     st.number_input("Espera (s)", min_value=0.0, max_value=60.0, step=0.5, key="wait", disabled=busy)
@@ -311,9 +470,13 @@ st.subheader("1. Sitio a analizar")
 st.text_input("URL", key="url", disabled=busy)
 st.caption("El análisis siempre abre el navegador (Selenium) para detectar si el sitio es estático o dinámico.")
 
-a1, a2, a3, _ = st.columns([1, 1, 1, 4])
+a1, a1b, a2, a3, _ = st.columns([1, 1.4, 1, 1, 2])
 if a1.button("Analizar sitio", type="primary", disabled=busy):
     _on_analyze()
+# Se habilita solo si la URL escrita ya está en el historial de análisis
+_known = ctrl.analyzed_entry(st.session_state["url"]) is not None
+if a1b.button("Analizar de nuevo y comparar", disabled=busy or not _known):
+    _on_reanalyze()
 if a2.button("3. Extraer datos", disabled=busy):
     _on_extract()
 if a3.button("Cancelar", disabled=not busy):
@@ -323,6 +486,9 @@ if a3.button("Cancelar", disabled=not busy):
 if busy:
     st.caption("⏳ Trabajando… el estado se actualiza solo.")
 
+_notice = st.session_state.pop("notice", None)
+if _notice:
+    st.info(_notice, icon="ℹ️")
 if ctrl.last_error:
     st.error(ctrl.last_error)
     st.button("Descartar error", on_click=ctrl.dismiss_error, key="err_dismiss")
@@ -337,8 +503,17 @@ tab_report, tab_hist, tab_res, tab_log, tab_act = st.tabs([
     "Bitácora",
 ])
 with tab_report:
-    if ctrl.report_text:
-        st.code(ctrl.report_text, language=None)
+    if ctrl.report_obj is not None:
+        if ctrl.report_note:
+            st.info(f"📁 {ctrl.report_note}")
+        _render_report(ctrl.report_obj)
+        if ctrl.report_comparison is not None:
+            st.divider()
+            _render_comparison(ctrl.report_comparison)
+        with st.expander("Ver reporte en texto"):
+            st.code(ctrl.report_text, language=None)
+    elif ctrl.report_text:
+        st.code(ctrl.report_text, language=None)  # mensajes de progreso («Analizando…»)
     else:
         st.caption("Ingresa una URL y presiona «Analizar sitio».")
 with tab_hist:

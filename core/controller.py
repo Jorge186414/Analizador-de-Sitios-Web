@@ -15,6 +15,7 @@ from typing import Any, Callable
 from . import pipeline
 from .activity_log import (ANALISIS, AUTENTICACION, CANCELACION, CAPTCHA, EXTRACCION,
                            HISTORIAL, PAGINACION, SISTEMA, ActivityEntry, ActivityLog, classify)
+from .compare import Comparison, diff_reports
 from .errors import BrowserError, ScrapingCancelled
 from .history import AnalysisHistory
 from .login import LoginResponse
@@ -69,6 +70,9 @@ class AppController:
         self.results: dict[str, list[dict]] = {}
         self.results_url = ""        # sitio al que pertenecen los resultados actuales
         self.report_text = ""
+        self.report_obj: AnalysisReport | None = None      # reporte mostrado, estructurado
+        self.report_note = ""                              # p. ej. «Análisis guardado …»
+        self.report_comparison: Comparison | None = None   # comparación con el análisis anterior
         self.last_url = ""
         # Paginación detectada en el último análisis consultado y la URL a la que corresponde
         self.pagination: PaginationInfo | None = None
@@ -106,14 +110,20 @@ class AppController:
         with self._lock:
             if self.pagination is not None and _norm_url(url) == _norm_url(self.pagination_url):
                 return self.pagination
-            return None
+            # Sitio analizado antes (y luego se analizó otro): se recupera del historial
+            saved = self.history.latest_for(url, _norm_url)
+            return saved.report.pagination if saved is not None else None
 
     def analysis_for(self, url: str) -> AnalysisReport | None:
-        """Análisis que corresponde a esta URL (None si no se analizó)."""
+        """Análisis que corresponde a esta URL (None si nunca se analizó).
+
+        Si el último análisis es de otro sitio, se recupera el más reciente de esta URL del historial.
+        """
         with self._lock:
             if self.analysis is not None and _norm_url(url) == _norm_url(self.analysis_url):
                 return self.analysis
-            return None
+            saved = self.history.latest_for(url, _norm_url)
+            return saved.report if saved is not None else None
 
     def methods_for(self, url: str) -> list[str]:
         """Métodos de extracción permitidos para la URL: ["selenium"] o ["selenium", "bs4"].
@@ -154,9 +164,15 @@ class AppController:
         with self._lock:
             self.last_error = None
 
-    def _set_report(self, text: str) -> None:
+    def _set_report(self, text: str, report: AnalysisReport | None = None, note: str = "",
+                    comparison: Comparison | None = None) -> None:
+        """Fija el reporte mostrado. `report`/`note`/`comparison` son la versión estructurada
+        (la usa la interfaz web para darle formato); `text` sigue siendo la versión en texto."""
         with self._lock:
             self.report_text = text
+            self.report_obj = report
+            self.report_note = note
+            self.report_comparison = comparison
             self.report_version += 1
 
     # --------------------------------------------------------- hilo de trabajo
@@ -217,6 +233,61 @@ class AppController:
             "El análisis no se completó. Revisa el registro para ver el motivo."))
         return True
 
+    def analyzed_entry(self, url: str):
+        """Entrada del historial con el análisis más reciente de esta URL (None si nunca se analizó).
+
+        Las interfaces habilitan «Analizar de nuevo y comparar» solo cuando esto devuelve algo.
+        """
+        with self._lock:
+            return self.history.latest_for(url, _norm_url)
+
+    def start_reanalysis(self, url: str, browser: str) -> bool:
+        """Vuelve a analizar un sitio ya analizado y compara el resultado con el análisis guardado.
+
+        False si ya hay una tarea en curso o si el sitio no estaba en el historial.
+        """
+        url = url.strip()
+        previous = self.analyzed_entry(url)
+        if previous is None or not self._begin():
+            return False
+        self.last_url = url
+        self._discard_results_if_new_site(url)
+        self._set_report("Analizando de nuevo para comparar con el análisis guardado...")
+        self.record(ANALISIS, f"Nuevo análisis con navegador ({browser}) iniciado para {url}; "
+                              f"se comparará con el del {previous.stamp}")
+
+        def task() -> None:
+            report = self._run_analysis(url, browser, self.log, self._captcha_handler,
+                                        self.cancel_event, login_handler=self._login_handler)
+            self._finish_report(report, url, previous=previous)
+
+        self._start(task, on_abort=lambda: self._set_report(
+            "El nuevo análisis no se completó. Revisa el registro para ver el motivo."))
+        return True
+
+    def analyze_or_reuse(self, url: str, browser: str) -> str | None:
+        """Valida el historial antes de analizar.
+
+        Si el sitio ya se analizó, NO se vuelve a analizar: se carga el análisis guardado y se
+        devuelve el mensaje que las interfaces muestran al usuario. Si no estaba, inicia el
+        análisis y devuelve None. (Para volver a analizar un sitio hay que quitarlo del historial.)
+        """
+        url = url.strip()
+        with self._lock:
+            if self.busy:
+                return None
+            saved = self.history.latest_for(url, _norm_url)
+        if saved is None:
+            self.start_analysis(url, browser)
+            return None
+        self.last_url = url
+        self._discard_results_if_new_site(url)
+        self.view_history(saved.id)
+        self.record(HISTORIAL, f"El sitio {url} ya se había analizado ({saved.stamp}); no se repitió el análisis")
+        return (f"Este sitio ya se analizó el {saved.stamp} (sitio {saved.report.site_type or 'sin determinar'}). "
+                "Se cargó el análisis guardado del historial y ya puedes extraer datos. "
+                "Si quieres analizarlo otra vez y comparar los resultados, usa «Analizar de nuevo y comparar».")
+
     def start_extraction(self, opts: ExtractionOptions) -> bool:
         """Inicia una extracción con el navegador visible. False si ya hay una tarea."""
         if not self._begin():
@@ -226,6 +297,14 @@ class AppController:
         opts.max_pages = max(1, min(int(opts.max_pages), MAX_PAGES_LIMIT))
         if opts.max_pages > 1 and self.pagination_for(opts.url) is None:
             opts.max_pages = 1
+        from .cleaning import CLEANING_CATALOG
+        opts.clean = [k for k in opts.clean if k in CLEANING_CATALOG]
+        with self._lock:
+            current = self.analysis is not None and _norm_url(opts.url) == _norm_url(self.analysis_url)
+            saved = None if current else self.history.latest_for(opts.url, _norm_url)
+        if saved is not None:
+            self.record(HISTORIAL, f"Se recuperó el análisis guardado ({saved.stamp}) de {saved.url} "
+                                   f"para la extracción (sitio {saved.report.site_type or 'sin determinar'})")
         # BeautifulSoup solo si el análisis determinó que el sitio es estático
         if opts.method not in self.methods_for(opts.url):
             if opts.method == "bs4":
@@ -235,7 +314,9 @@ class AppController:
         what = ", ".join(opts.selected + ([f"css: {opts.custom_selector}"] if opts.custom_selector else []))
         paginas = f"; páginas máx.: {opts.max_pages}" if opts.max_pages > 1 else ""
         self.record(EXTRACCION, f"Extracción iniciada para {opts.url} (método: {METHOD_LABELS[opts.method]}; "
-                                f"elementos: {what}{paginas})")
+                                f"elementos: {what}{paginas}"
+                                f"{'; con hora y método en cada registro' if opts.stamp else ''}"
+                                f"{'; limpieza: ' + ', '.join(opts.clean) if opts.clean else ''})")
 
         def task() -> None:
             data = self._run_extraction(opts, self.log, self._captcha_handler,
@@ -262,10 +343,17 @@ class AppController:
         if p is not None:
             p.resolve(False if p.kind == "captcha" else LoginResponse("cancel"))
 
-    def _finish_report(self, report: AnalysisReport, typed_url: str = "") -> None:
-        self._set_report(report.to_text())
+    def _finish_report(self, report: AnalysisReport, typed_url: str = "", previous=None) -> None:
+        text = report.to_text()
+        diffs = None
+        cmp = None
+        if previous is not None:
+            cmp = diff_reports(previous.report, report, previous.stamp)
+            diffs = cmp.total
+            text += "\n\n" + cmp.to_text()
+        self._set_report(text, report, comparison=cmp)
         with self._lock:
-            self.history.add(report)
+            self.history.add(report, typed_url)
             self.history_version += 1
             self.pagination = report.pagination
             self.pagination_url = typed_url or report.url
@@ -278,6 +366,9 @@ class AppController:
         self.record(ANALISIS, f"Análisis finalizado: {len(report.findings)} mecanismo(s) detectado(s); "
                               f"sitio {report.site_type or 'sin determinar'}; extracción con: {metodos}")
         self.record(HISTORIAL, "Análisis guardado en el historial")
+        if diffs is not None:
+            self.record(ANALISIS, "Comparación con el análisis anterior: "
+                                  + (f"{diffs} diferencia(s)" if diffs else "sin cambios"))
 
     def _discard_results_if_new_site(self, url: str) -> None:
         """Al analizar un sitio distinto se eliminan los resultados de la extracción anterior.
@@ -358,7 +449,8 @@ class AppController:
         entry = self.history.get(entry_id)
         if entry is None:
             return False
-        self._set_report(f"[Análisis guardado {entry.stamp}]\n\n" + entry.report.to_text())
+        self._set_report(f"[Análisis guardado {entry.stamp}]\n\n" + entry.report.to_text(),
+                         entry.report, note=f"Análisis guardado el {entry.stamp}")
         with self._lock:
             self.pagination = entry.report.pagination
             self.pagination_url = entry.url

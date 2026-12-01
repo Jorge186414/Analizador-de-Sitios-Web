@@ -14,6 +14,7 @@ class HistoryEntry:
     timestamp: datetime
     url: str
     report: AnalysisReport
+    typed_url: str = ""   # URL escrita por el usuario (puede diferir de la final si hubo redirección o login)
 
     @property
     def stamp(self) -> str:
@@ -44,14 +45,24 @@ class AnalysisHistory:
         self._entries: list[HistoryEntry] = []
         self._next_id = 1
 
-    def add(self, report: AnalysisReport) -> HistoryEntry:
-        entry = HistoryEntry(self._next_id, datetime.now(MX_TZ), report.url, report)
+    def add(self, report: AnalysisReport, typed_url: str = "") -> HistoryEntry:
+        entry = HistoryEntry(self._next_id, datetime.now(MX_TZ), report.url, report, typed_url)
         self._next_id += 1
         self._entries.append(entry)
         return entry
 
     def get(self, entry_id: int) -> HistoryEntry | None:
         return next((e for e in self._entries if e.id == entry_id), None)
+
+    def latest_for(self, url: str, norm=lambda u: u.strip().rstrip("/").lower()) -> HistoryEntry | None:
+        """Análisis guardado más reciente de esta URL (la escrita o la final), o None."""
+        wanted = norm(url)
+        if not wanted:
+            return None
+        for e in reversed(self._entries):
+            if wanted in (norm(e.url), norm(e.typed_url)):
+                return e
+        return None
 
     def remove(self, entry_id: int) -> None:
         self._entries = [e for e in self._entries if e.id != entry_id]

@@ -71,6 +71,8 @@ web_extractor/
 │   ├── errors.py
 │   ├── blocking.py
 │   ├── static_session.py
+│   ├── compare.py
+│   ├── cleaning.py
 │   ├── analyzer.py
 │   ├── discovery.py
 │   ├── pagination.py
@@ -98,7 +100,7 @@ web_extractor/
 |---|---|
 | `gui/app.py` | Pantalla Tkinter. Consulta el estado del controlador cada 100 ms y dibuja lo que cambió: registro, bitácora, reporte, historial, resultados, botones y avisos. |
 | `gui/login_dialog.py` | Diálogo modal de Tkinter para pedir usuario y contraseña cuando se detecta un login. |
-| `gui/streamlit_app.py` | Pantalla web. Mismo contenido que Tkinter, con los avisos de captcha y login dentro de la página en lugar de ventanas emergentes. |
+| `gui/streamlit_app.py` | Pantalla web. Mismo contenido y comportamiento que Tkinter, pero el análisis se dibuja con formato (`_render_report`, `_render_comparison`: métricas, tarjetas de color, tablas y secciones plegables) a partir del reporte estructurado que expone el controlador (`report_obj`, `report_note`, `report_comparison`); Tkinter sigue usando `report_text`.  con los avisos de captcha y login dentro de la página en lugar de ventanas emergentes. |
 
 ### 3.3 Controlador
 
@@ -111,6 +113,8 @@ web_extractor/
 | Archivo | Responsabilidad |
 |---|---|
 | `core/errors.py`, `core/blocking.py`, `core/static_session.py` | Excepciones comunes (`ScrapingCancelled`, `BrowserError`); detección de bloqueos/captchas por título y texto (`detect_block`); `RequestsSession`, la sesión sin navegador usada por la extracción con BeautifulSoup. |
+| `core/compare.py` | `compare_reports(anterior, nuevo)`: texto y conteo de diferencias entre dos análisis del mismo sitio. Solo depende de `models`. |
+| `core/cleaning.py` | `CLEANING_CATALOG` (las 5 opciones de limpieza que dibujan ambas interfaces) y `clean_results()`, que limpia con pandas. pandas se importa solo al limpiar. |
 | `core/pipeline.py` | Orquesta los módulos de bajo nivel en dos casos de uso: `run_analysis()` y `run_extraction()` (incluye el recorrido de páginas y el registro de datos repetidos omitidos). No sabe nada de ventanas ni de Streamlit. |
 
 ### 3.5 Lógica especializada (`core/`)
@@ -125,7 +129,7 @@ web_extractor/
 | `browser.py` | `BrowserSession`: abre Chrome, Firefox o Edge en modo visible, navega, hace scroll, hace clic en «siguiente» / «cargar más», detecta captchas, gestiona el login y entrega las cookies de la sesión a `requests`. | **Sí** |
 | `static_session.py` | `RequestsSession`: alternativa a `BrowserSession` para sitios estáticos. Descarga con `requests`, sin navegador, y ofrece la misma interfaz (`open`, `page_html`, `current_url`…). Si el sitio responde 401/403/429/503, o muestra un captcha, falla con un mensaje que recomienda Selenium. | No |
 | `extractor.py` | Un extractor por tipo de elemento sobre HTML ya renderizado (BeautifulSoup) y la **eliminación de registros repetidos**. No depende de Selenium. | No |
-| `exporters.py` | Convierte los resultados a JSON o CSV, como texto o como archivo. | No |
+| `exporters.py` | Convierte los resultados a JSON, CSV y Excel (`results_to_xlsx`: hoja «Resumen» + una hoja por tipo de elemento), como texto, bytes o archivo. CSV y Excel usan pandas (el CSV tiene respaldo con el módulo `csv` si falta; Excel necesita pandas y openpyxl y, si faltan, lanza `ExportUnavailable`). | Pandas, solo al exportar |
 | `history.py` | Historial de análisis en memoria (hora, URL, renderizado, frameworks y tipo de sitio). | No |
 | `activity_log.py` | Bitácora de actividad con hora de México y clasificación automática del tipo de actividad. | No |
 
@@ -172,8 +176,10 @@ Un módulo de abajo nunca importa a uno de arriba: `core/` no sabe que existe `g
    - **Dinámico** si ocurre alguna de estas señales: el texto crece ≥ 300 caracteres y ≥ 1,3×; el DOM crece más de 1,5× y más de 30 nodos; hay contenedor SPA vacío; el scroll infinito está confirmado; o la paginación es por «cargar más» / botón «siguiente».
    - **Estático** en cualquier otro caso. Las peticiones XHR que solo parecen de analítica no bastan para marcarlo dinámico.
    - Los motivos quedan en `AnalysisReport.site_type_reasons` y se muestran en la sección «TIPO DE SITIO» del reporte.
-9. **Métodos de extracción permitidos** (`AnalysisReport.extraction_methods`): estático → `selenium` y `bs4`; dinámico → solo `selenium`. `bs4_allowed` exige sitio estático, sin login y con HTML de `requests` válido (sin bloqueo). `AppController.methods_for(url)` lo expone a las interfaces, y `start_extraction` fuerza Selenium si se pide `bs4` sin estar permitido.
-10. **Cierre:** el controlador guarda el reporte, lo agrega al historial, actualiza la paginación disponible y anota en la bitácora algo como «Análisis finalizado: N mecanismo(s) detectado(s); sitio estático; extracción con: Selenium y BeautifulSoup».
+9. **Recuperación de análisis previos:** `AppController.analysis_for(url)` y `pagination_for(url)` devuelven el último análisis si es de esa URL; si no, buscan en el historial (`AnalysisHistory.latest_for`, por la URL escrita o la final) el análisis más reciente de ese sitio. Así, tras analizar otros sitios, volver a escribir una URL ya analizada devuelve sus métodos y su paginación sin analizar de nuevo; `start_extraction` lo anota en la bitácora.
+   - **Validación previa:** las interfaces llaman a `AppController.analyze_or_reuse(url, navegador)`. Si el historial ya tiene ese sitio, no se analiza otra vez: se carga el análisis guardado (`view_history`), se anota en la bitácora y se devuelve un mensaje («Este sitio ya se analizó el …») que Tkinter muestra en un cuadro de información y Streamlit en un aviso. Si no está, inicia el análisis normal. Para repetirlo existe el botón **Analizar de nuevo y comparar** (`AppController.start_reanalysis`), habilitado solo cuando `analyzed_entry(url)` encuentra el sitio en el historial. Hace un análisis nuevo y `core/compare.py` (`compare_reports`) agrega al reporte una sección «COMPARACIÓN CON EL ANÁLISIS ANTERIOR»: cambios en tipo de sitio, métodos disponibles, login, código HTTP, texto, nodos y paginación; mecanismos de carga nuevos o que ya no se detectan; y vías oficiales verificadas nuevas o que dejaron de responder. Ambos análisis quedan en el historial y la bitácora anota cuántas diferencias hubo. Si se elimina la entrada del historial, ya no se recupera.
+10. **Métodos de extracción permitidos** (`AnalysisReport.extraction_methods`): estático → `selenium` y `bs4`; dinámico → solo `selenium`. `bs4_allowed` exige sitio estático, sin login y con HTML de `requests` válido (sin bloqueo). `AppController.methods_for(url)` lo expone a las interfaces, y `start_extraction` fuerza Selenium si se pide `bs4` sin estar permitido.
+11. **Cierre:** el controlador guarda el reporte, lo agrega al historial, actualiza la paginación disponible y anota en la bitácora algo como «Análisis finalizado: N mecanismo(s) detectado(s); sitio estático; extracción con: Selenium y BeautifulSoup».
 
 ### 4.3 Extracción (`run_extraction`)
 
@@ -187,8 +193,10 @@ Un módulo de abajo nunca importa a uno de arriba: `core/` no sabe que existe `g
    - *«Cargar más»* (solo Selenium): hace clic hasta *N−1* veces y extrae al final, porque el contenido se acumula en la misma página.
    - Con BeautifulSoup solo se recorren los enlaces «siguiente».
    - Cada registro lleva una columna `pagina`.
-6. **Sin datos repetidos:** dentro de cada tipo de elemento, un registro idéntico a uno anterior no se guarda. Se ignoran los campos que solo numeran (`pagina`, `lista`, `tabla`, `formulario`) para que listas o tablas iguales también cuenten como repetidas. El registro indica cuántos se omitieron.
-7. El controlador guarda los resultados y la interfaz los muestra; desde ahí se exportan a JSON o CSV.
+6. **Sin datos repetidos:** dentro de cada tipo de elemento, un registro idéntico a uno anterior no se guarda. Se ignoran los campos que solo numeran (`pagina`, `lista`, `tabla`, `formulario`) y los de hora/método (`extraido_en`, `metodo`) para que listas o tablas iguales también cuenten como repetidas. El registro indica cuántos se omitieron.
+7. **Limpieza de datos (opcional, pandas):** con `ExtractionOptions.clean`, `pipeline._clean()` llama a `core/cleaning.py` (`clean_results`) sobre el resultado final. Cada tipo de elemento se convierte en un `DataFrame` y se aplican, según las casillas: recorte de espacios, eliminación de registros vacíos (un registro con solo campos estructurales como `padre` o `lazy` cuenta como vacío), de columnas vacías, conversión de textos numéricos y eliminación de repetidos nuevos. No modifica los datos originales, no cambia los tipos de las demás columnas y, si pandas no está instalado, se omite con un aviso en el Registro.
+8. **Hora y método (opcional):** con `ExtractionOptions.stamp` activo, `extractor.stamp_records()` agrega a cada registro `extraido_en` (hora de Ciudad de México en el momento de extraer esa página) y `metodo` (`Selenium` o `BeautifulSoup`). Ambos campos están en `STAMP_FIELDS`, que se ignora al comparar repetidos, así que un registro igual en otra página o a otra hora sigue contando como repetido.
+9. El controlador guarda los resultados y la interfaz los muestra; desde ahí se exportan a JSON o CSV.
 
 ### 4.4 Captcha e inicio de sesión: el mecanismo `Prompt`
 
@@ -229,7 +237,7 @@ Detalles:
 | Clase | Módulo | Para qué sirve |
 |---|---|---|
 | `ElementSpec` | `models` | Un tipo de elemento extraíble (clave, etiqueta, descripción). `ELEMENT_CATALOG` tiene 14. |
-| `ExtractionOptions` | `models` | Parámetros de una extracción: URL, elementos, selector CSS, navegador, espera, scrolls, páginas máx. y método (`selenium` o `bs4`). |
+| `ExtractionOptions` | `models` | Parámetros de una extracción: URL, elementos, selector CSS, navegador, espera, scrolls, páginas máx., método (`selenium` o `bs4`) y `stamp` (guardar hora y método en cada registro). |
 | `AnalysisReport` | `models` | Resultado de un análisis: tipo de sitio y motivos (`site_type`, `site_type_reasons`), longitudes de texto inicial y renderizado, `static_fetch_ok`, `login_detected`, y los métodos permitidos. Genera el texto del reporte. |
 | `RequestsSession` | `static_session` | Sesión sin navegador para extraer con BeautifulSoup. |
 | `Finding` | `models` | Un mecanismo de carga detectado (categoría, nombre, evidencia). |
@@ -293,6 +301,8 @@ Detalles:
 |---|---|
 | `selenium>=4.15` | Control del navegador visible en el análisis y en la extracción con Selenium (Selenium Manager descarga el driver). |
 | `beautifulsoup4>=4.12` | Análisis del HTML (extracción, detección, descubrimiento). |
+| `pandas>=2.1` | Limpieza de datos extraídos y exportación a CSV/Excel. Opcional: sin él, la limpieza se omite y el CSV usa el módulo estándar. |
+| `openpyxl>=3.1` | Escritura de archivos Excel (.xlsx). |
 | `requests>=2.31` | Descarga del HTML inicial, sondeo de vías oficiales y extracción con BeautifulSoup en sitios estáticos. |
 | `streamlit>=1.37` | Interfaz web (usa `st.fragment`). |
 | `tzdata` (solo Windows) | Zona horaria de Ciudad de México. |

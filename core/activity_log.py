@@ -49,7 +49,7 @@ def classify(text: str) -> str:
         return PAGINACION
     if low.startswith("análisis"):
         return ANALISIS
-    if low.startswith("extracción con"):
+    if low.startswith("extracción con") or low.startswith("limpieza"):
         return EXTRACCION
     if low.startswith("exportado"):
         return EXPORTACION

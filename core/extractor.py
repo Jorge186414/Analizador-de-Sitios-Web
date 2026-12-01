@@ -207,7 +207,9 @@ EXTRACTORS: dict[str, Extractor] = {
 
 
 # Campos que solo numeran el registro (no son datos): se ignoran al comparar duplicados
-ORDER_FIELDS = ("pagina", "lista", "tabla", "formulario")
+# «extraido_en» y «metodo» son metadatos opcionales de la extracción: tampoco cuentan como datos
+STAMP_FIELDS = ("extraido_en", "metodo")
+ORDER_FIELDS = ("pagina", "lista", "tabla", "formulario") + STAMP_FIELDS
 
 
 def record_signature(rec: Record) -> str:
@@ -227,6 +229,17 @@ def dedupe_records(records: list[Record]) -> tuple[list[Record], int]:
         seen.add(sig)
         unique.append(rec)
     return unique, len(records) - len(unique)
+
+
+def stamp_records(results: dict[str, list[Record]], method_name: str,
+                  when: str | None = None) -> dict[str, list[Record]]:
+    """Agrega a cada registro la hora de extracción (Ciudad de México) y el método usado."""
+    if when is None:
+        from .activity_log import MX_TZ
+        from datetime import datetime
+        when = datetime.now(MX_TZ).strftime("%Y-%m-%d %H:%M:%S")
+    return {key: [{**rec, "extraido_en": when, "metodo": method_name} for rec in recs]
+            for key, recs in results.items()}
 
 
 def extract(html: str, base_url: str, selected: list[str],

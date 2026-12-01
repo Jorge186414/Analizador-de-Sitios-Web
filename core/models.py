@@ -46,6 +46,8 @@ class ExtractionOptions:
     scroll_pause: float = 1.5
     max_pages: int = 1               # páginas a recorrer si el sitio tiene paginación (1 = solo la actual)
     method: str = "selenium"         # selenium | bs4 (bs4 solo en sitios estáticos)
+    clean: list[str] = field(default_factory=list)   # limpieza de datos (claves de cleaning.CLEANING_CATALOG)
+    stamp: bool = False              # agrega a cada registro la hora de extracción (CDMX) y el método usado
 
 
 @dataclass
@@ -60,6 +62,7 @@ METHOD_LABELS = {
     "selenium": "Selenium (navegador visible)",
     "bs4": "BeautifulSoup (requests, sin navegador)",
 }
+METHOD_NAMES = {"selenium": "Selenium", "bs4": "BeautifulSoup"}  # valor de la columna «metodo»
 SITE_STATIC = "estático"
 SITE_DYNAMIC = "dinámico"
 

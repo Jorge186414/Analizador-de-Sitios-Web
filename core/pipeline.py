@@ -21,7 +21,7 @@ import requests
 from bs4 import BeautifulSoup
 
 from . import analyzer, extractor, login, pagination
-from .models import AnalysisReport, ExtractionOptions
+from .models import METHOD_NAMES, AnalysisReport, ExtractionOptions
 from .static_session import RequestsSession
 
 if TYPE_CHECKING:  # solo para anotaciones; no importa Selenium en tiempo de ejecución
@@ -156,6 +156,7 @@ def run_extraction(opts: ExtractionOptions, log: LogFn,
             session.scroll(opts.scroll_times, opts.scroll_pause)
             session.ensure_no_captcha()
             results = _extract_from(session, opts, log)
+    results = _clean(results, opts, log)
     for key, recs in results.items():
         log(f"  {key}: {len(recs)} registro(s)")
     return results
@@ -170,7 +171,7 @@ def _extract_from(session: ExtractionSession, opts: ExtractionOptions, log: LogF
     results = extractor.extract(session.page_html(), session.current_url,
                                 opts.selected, opts.custom_selector, stats)
     _log_duplicates(stats, log)
-    return results
+    return _stamp(results, opts, log)
 
 
 # ------------------------------------------------------------------ paginación
@@ -196,6 +197,26 @@ def _merge_page(acc: dict[str, list[dict]], seen: dict[str, set], new: dict[str,
     return added
 
 
+def _stamp(results: dict[str, list[dict]], opts: ExtractionOptions, log: LogFn) -> dict[str, list[dict]]:
+    """Si se pidió, agrega a cada registro la hora de extracción (CDMX) y el método usado."""
+    if not opts.stamp:
+        return results
+    out = extractor.stamp_records(results, METHOD_NAMES.get(opts.method, opts.method))
+    log("Se agregó a cada registro la hora de extracción (Ciudad de México) y el método usado.")
+    return out
+
+
+def _clean(results: dict[str, list[dict]], opts: ExtractionOptions, log: LogFn) -> dict[str, list[dict]]:
+    """Aplica la limpieza de datos (pandas) elegida por el usuario sobre el resultado final."""
+    if not opts.clean:
+        return results
+    from .cleaning import clean_results
+
+    cleaned, report = clean_results(results, opts.clean)
+    log(f"Limpieza de datos: {report.summary()}")
+    return cleaned
+
+
 def _log_duplicates(stats: dict[str, int], log: LogFn) -> None:
     total = sum(stats.values())
     if total:
@@ -210,8 +231,11 @@ def _extract_paginated(session: ExtractionSession, opts: ExtractionOptions, log:
     stats: dict[str, int] = {}
 
     def extract_now() -> dict[str, list[dict]]:
-        return extractor.extract(session.page_html(), session.current_url,
-                                 opts.selected, opts.custom_selector, stats)
+        res = extractor.extract(session.page_html(), session.current_url,
+                                opts.selected, opts.custom_selector, stats)
+        if opts.stamp:  # cada página lleva la hora en que se extrajo
+            res = extractor.stamp_records(res, METHOD_NAMES.get(opts.method, opts.method))
+        return res
 
     def detect():
         return pagination.detect_pagination(BeautifulSoup(session.page_html(), "html.parser"),
